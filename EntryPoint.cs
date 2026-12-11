@@ -3,6 +3,7 @@ using Rage.Native;
 using System;
 using System.Linq;
 using System.Reflection;
+using System.Windows.Forms;
 
 [assembly: Rage.Attributes.Plugin("SlowCopOvertake", Description = "", Author = "SSStuart", PrefersSingleInstance = true, SupportUrl = "https://ssstuart.net/discord")]
 
@@ -14,6 +15,8 @@ namespace SlowCopOvertake
         public static string pluginVersion = Assembly.GetExecutingAssembly().GetName().Version.ToString();
 
         private static int checkDelayMs = 500;
+        private static bool manualActivationEnabled = false;
+        private static uint manualActivationNotification = 0;
 
         public static void Main()
         {
@@ -21,27 +24,67 @@ namespace SlowCopOvertake
 
             Settings.LoadSettings();
 
+            bool isKeyButtonDefined = Settings.MANUAL_ACTIVATION_KEY != Keys.None || Settings.MANUAL_ACTIVATION_CONT_BUTTON != ControllerButtons.None;
 
             float checkFrequency = Settings.CHECK_FREQUENCY;
             checkDelayMs = (int)(1 / checkFrequency) * 1000;
 
-            if (Settings.CHECK_FREQUENCY == 0 || Settings.CHECK_FREQUENCY > 100)
+            uint manualActivationTimeout = 0;
+            GameFiber manualActivationFiber = null;
+
+            if (checkFrequency == 0 || checkFrequency > 100)
             {
-                Game.LogTrivial("Plugin stopped! Check frequency is " + (Settings.CHECK_FREQUENCY == 0 ? "too low" : "too high"));
+                Game.LogTrivial("Plugin stopped! Check frequency is " + (checkFrequency == 0 ? "too low" : "too high"));
                 return;
             }
 
-            GameFiber.StartNew(delegate
+            if (isKeyButtonDefined)
             {
-                while (true)
+                GameFiber.StartNew(delegate
                 {
-                    if (Game.LocalPlayer.Character.Exists() && Game.LocalPlayer.Character.IsInAnyPoliceVehicle && Game.LocalPlayer.Character.CurrentVehicle.Speed > 2)
+                    while (true)
                     {
-                        CheckForVehicles();
+                        GameFiber.Yield();
+
+                        if (((Settings.MANUAL_ACTIVATION_KEY != Keys.None && Game.IsKeyDown(Settings.MANUAL_ACTIVATION_KEY)) || (Settings.MANUAL_ACTIVATION_CONT_BUTTON != ControllerButtons.None && Game.IsControllerButtonDown(Settings.MANUAL_ACTIVATION_CONT_BUTTON)))
+                            && Game.LocalPlayer.Character.Exists() && Game.LocalPlayer.Character.IsInAnyPoliceVehicle)
+                        {
+                            manualActivationEnabled = !manualActivationEnabled;
+                            DisplayStatusNotification(manualActivationEnabled);
+
+                            if (!manualActivationEnabled)
+                            {
+                                if (manualActivationFiber != null && manualActivationFiber.IsAlive)
+                                    manualActivationFiber.Abort();
+                                continue;
+                            }
+
+                            manualActivationTimeout = Game.GameTime + (uint)(Settings.MANUAL_ACTIVATION_TIME * 1000);
+                            manualActivationFiber = GameFiber.StartNew(delegate
+                            {
+                                while (manualActivationEnabled && (Settings.MANUAL_ACTIVATION_TIME == 0 || Game.GameTime < manualActivationTimeout))
+                                {
+                                    CheckForVehicles();
+                                    GameFiber.Wait(checkDelayMs);
+                                }
+                                DisplayStatusNotification(false);
+                            });
+                        }
                     }
-                    GameFiber.Wait(checkDelayMs);
-                }
-            });
+                });
+            }
+            else
+            {
+                GameFiber.StartNew(delegate
+                {
+                    while (true)
+                    {
+                        if (Game.LocalPlayer.Character.Exists() && Game.LocalPlayer.Character.IsInAnyPoliceVehicle && Game.LocalPlayer.Character.CurrentVehicle.Speed > 2)
+                            CheckForVehicles();
+                        GameFiber.Wait(checkDelayMs);
+                    }
+                });
+            }
         }
 
         private static void CheckForVehicles()
@@ -72,12 +115,12 @@ namespace SlowCopOvertake
                 uint timeout = Game.GameTime + 30000;
                 GameFiber.StartNew(delegate
                 {
-                    while (Game.GameTime < timeout && vehicle.Exists() && Vector3.DistanceSquared(vehicle.Position, Game.LocalPlayer.Character.GetOffsetPosition(new Vector3(-6, -10, 0))) < 20 * 20)
+                    while (manualActivationEnabled && Game.GameTime < timeout && vehicle.Exists() && Vector3.DistanceSquared(vehicle.Position, Game.LocalPlayer.Character.GetOffsetPosition(new Vector3(-6, -10, 0))) < 20 * 20)
                     {
                         vehicle.Driver.Tasks.CruiseWithVehicle(Math.Max(5, Game.LocalPlayer.Character.CurrentVehicle.Speed * (isOnHighway ? 0.45f : 1) + (float)MathHelper.GetRandomDouble(0, 2)));
                         GameFiber.Sleep(1000);
                     }
-                   
+
                     if (vehicle.Exists())
                     {
                         vehicle.Metadata.AoC_slowed = false;
@@ -105,6 +148,17 @@ namespace SlowCopOvertake
             return isVehicleValid && !isOccupied && isVehicleBehindLeft && isDriverTaskFree && isVehicleDrivingFastEnough && isVehicleHeadingSimilarToPlayer && !vehicle.IsSirenOn;
         }
 
+
+        private static void DisplayStatusNotification(bool enabled)
+        {
+            Game.LogTrivial((enabled ? "Started" : "Stopped") + " slowing down passing drivers");
+
+            if (Settings.MANUAL_ACTIVATION_NOTIFICATION)
+            {
+                Game.RemoveNotification(manualActivationNotification);
+                manualActivationNotification = Game.DisplayNotification((enabled ? "~g~Started" : "~y~<i>Stopped") + " slowing down passing drivers</i>");
+            }
+        }
         private static void OnUnload(bool variable)
         {
             Game.LogTrivial("Unloaded");
